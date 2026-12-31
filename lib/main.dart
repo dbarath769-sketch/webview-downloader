@@ -72,6 +72,7 @@ class VideoQualityOption {
   final bool isHls;
   final int height;
   final int bandwidth;
+  final int durationSeconds;
   final double? sizeMb;
 
   const VideoQualityOption({
@@ -80,6 +81,7 @@ class VideoQualityOption {
     required this.isHls,
     required this.height,
     required this.bandwidth,
+    this.durationSeconds = 0,
     this.sizeMb,
   });
 }
@@ -181,6 +183,7 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
   int _pageDurationSeconds = 0;
 
   final Set<String> _inspectedCandidateUrls = <String>{};
+  final List<VideoQualityOption> _allRawQualities = <VideoQualityOption>[];
   final List<VideoQualityOption> _detectedQualities = <VideoQualityOption>[];
   final List<Map<String, dynamic>> _downloadTasks = <Map<String, dynamic>>[];
 
@@ -243,6 +246,7 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
     _pageThumbnailUrl = null;
     _pageDurationSeconds = 0;
     _inspectedCandidateUrls.clear();
+    _allRawQualities.clear();
     _detectedQualities.clear();
   }
 
@@ -359,6 +363,37 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
             if (s.src) found.add(s.src);
           });
 
+          // Inspect JS video metadata objects (flashvars, mediaDefinitions, sources, initials)
+          function scanObjectForMedia(obj, depth) {
+            if (!obj || typeof obj !== 'object' || depth > 4) return;
+            try {
+              if (Array.isArray(obj)) {
+                for (var i = 0; i < obj.length; i++) {
+                  scanObjectForMedia(obj[i], depth + 1);
+                }
+                return;
+              }
+              if (typeof obj.videoUrl === 'string') found.add(obj.videoUrl);
+              if (typeof obj.url === 'string' && (obj.url.indexOf('.mp4') !== -1 || obj.url.indexOf('.m3u8') !== -1)) found.add(obj.url);
+              if (typeof obj.src === 'string' && (obj.src.indexOf('.mp4') !== -1 || obj.src.indexOf('.m3u8') !== -1)) found.add(obj.src);
+              if (!title && typeof obj.video_title === 'string') title = obj.video_title;
+              if (!thumb && typeof obj.image_url === 'string') thumb = obj.image_url;
+              if (!duration && obj.video_duration) duration = parseInt(obj.video_duration, 10) || duration;
+              if (!duration && obj.duration) duration = parseInt(obj.duration, 10) || duration;
+              if (obj.mediaDefinitions) scanObjectForMedia(obj.mediaDefinitions, depth + 1);
+              if (obj.sources) scanObjectForMedia(obj.sources, depth + 1);
+              if (obj.qualityItems) scanObjectForMedia(obj.qualityItems, depth + 1);
+            } catch (e) {}
+          }
+
+          for (var key in window) {
+            try {
+              if (key.indexOf('flashvars') === 0 || key === 'initials' || key === 'xplayerSettings' || key === 'playerObjList') {
+                scanObjectForMedia(window[key], 0);
+              }
+            } catch (e) {}
+          }
+
           var ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
           ldScripts.forEach(function(sc) {
             try {
@@ -448,10 +483,9 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
 
   Future<int> _fetchHlsDurationSeconds(String mediaPlaylistUrl) async {
     try {
-      final http.Response resp = await http.get(
-        Uri.parse(mediaPlaylistUrl),
-        headers: _requestHeaders(),
-      );
+      final http.Response resp = await http
+          .get(Uri.parse(mediaPlaylistUrl), headers: _requestHeaders())
+          .timeout(const Duration(seconds: 8));
       if (resp.statusCode < 200 || resp.statusCode >= 300) return 0;
 
       double total = 0.0;
@@ -471,10 +505,9 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
 
   Future<void> _inspectHlsPlaylist(String playlistUrl) async {
     try {
-      final http.Response response = await http.get(
-        Uri.parse(playlistUrl),
-        headers: _requestHeaders(),
-      );
+      final http.Response response = await http
+          .get(Uri.parse(playlistUrl), headers: _requestHeaders())
+          .timeout(const Duration(seconds: 8));
       if (response.statusCode < 200 || response.statusCode >= 300) return;
 
       final List<String> lines = const LineSplitter().convert(response.body);
@@ -529,15 +562,12 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
       if (isMaster && parsedVariants.isNotEmpty) {
         final int durationSec =
             await _fetchHlsDurationSeconds(parsedVariants.first.url);
-        if (durationSec > 0 && durationSec < 15) {
-          return;
-        }
         if (durationSec > _pageDurationSeconds) {
           _pageDurationSeconds = durationSec;
         }
 
         final int effectiveDuration =
-            _pageDurationSeconds > 0 ? _pageDurationSeconds : durationSec;
+            durationSec > 0 ? durationSec : _pageDurationSeconds;
 
         final List<VideoQualityOption> sizedVariants = parsedVariants.map((v) {
           double? sizeMb;
@@ -550,13 +580,13 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
             isHls: true,
             height: v.height,
             bandwidth: v.bandwidth,
+            durationSeconds: effectiveDuration,
             sizeMb: sizeMb,
           );
         }).toList();
 
         _mergeDetectedQualities(sizedVariants);
       } else {
-        // Direct media playlist
         double total = 0.0;
         for (final String line in lines) {
           final String trimmed = line.trim();
@@ -567,9 +597,6 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
           }
         }
         final int durationSec = total.round();
-        if (durationSec > 0 && durationSec < 15) {
-          return;
-        }
         if (durationSec > _pageDurationSeconds) {
           _pageDurationSeconds = durationSec;
         }
@@ -582,6 +609,8 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
             isHls: true,
             height: _inferHeightFromLabel(label),
             bandwidth: 0,
+            durationSeconds:
+                durationSec > 0 ? durationSec : _pageDurationSeconds,
             sizeMb: null,
           ),
         ]);
@@ -600,9 +629,6 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
 
       final int contentLength =
           int.tryParse(headResp.headers['content-length'] ?? '0') ?? 0;
-      if (contentLength > 0 && contentLength < 300 * 1024) {
-        return;
-      }
 
       final String label = _inferResolutionLabel(mp4Url, 0);
       final double? sizeMb =
@@ -615,6 +641,7 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
           isHls: false,
           height: _inferHeightFromLabel(label),
           bandwidth: 0,
+          durationSeconds: _pageDurationSeconds,
           sizeMb: sizeMb,
         ),
       ]);
@@ -645,31 +672,66 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
   void _mergeDetectedQualities(List<VideoQualityOption> incoming) {
     if (!mounted) return;
     setState(() {
-      final Map<String, VideoQualityOption> deduped =
-          <String, VideoQualityOption>{
-        for (final VideoQualityOption q in _detectedQualities) q.label: q,
-      };
-
       for (final VideoQualityOption next in incoming) {
-        final VideoQualityOption? existing = deduped[next.label];
-        if (existing == null) {
-          deduped[next.label] = next;
+        final int idx = _allRawQualities.indexWhere((q) => q.url == next.url);
+        if (idx == -1) {
+          _allRawQualities.add(next);
         } else {
-          // Prefer HLS master/sized or higher bandwidth/size
-          final double nextScore = (next.sizeMb ?? 0) + next.bandwidth / 1000000;
-          final double existScore =
-              (existing.sizeMb ?? 0) + existing.bandwidth / 1000000;
-          if (nextScore > existScore) {
-            deduped[next.label] = next;
+          _allRawQualities[idx] = next;
+        }
+      }
+
+      // Filter out short clips (< 60s) or tiny files (< 3 MB) if longer/larger videos exist
+      final bool hasMainVideo = _allRawQualities.any((VideoQualityOption q) {
+        final bool longEnough = q.durationSeconds >= 60;
+        final bool bigEnough = q.sizeMb != null && q.sizeMb! >= 3.0;
+        return longEnough || bigEnough;
+      });
+
+      final List<VideoQualityOption> filtered = hasMainVideo
+          ? _allRawQualities.where((VideoQualityOption q) {
+              if (q.durationSeconds > 0 && q.durationSeconds < 60) {
+                return false;
+              }
+              if (q.sizeMb != null && q.sizeMb! < 3.0) {
+                return false;
+              }
+              return true;
+            }).toList()
+          : List<VideoQualityOption>.from(_allRawQualities);
+
+      // Deduplicate by resolution label, keeping longest duration & largest MB
+      final Map<String, VideoQualityOption> deduped =
+          <String, VideoQualityOption>{};
+      for (final VideoQualityOption q in filtered) {
+        final VideoQualityOption? existing = deduped[q.label];
+        if (existing == null) {
+          deduped[q.label] = q;
+        } else {
+          final int durCmp = q.durationSeconds.compareTo(existing.durationSeconds);
+          if (durCmp > 0) {
+            deduped[q.label] = q;
+          } else if (durCmp == 0) {
+            final double nextSize = q.sizeMb ?? 0;
+            final double existSize = existing.sizeMb ?? 0;
+            if (nextSize > existSize ||
+                (nextSize == existSize && q.bandwidth > existing.bandwidth)) {
+              deduped[q.label] = q;
+            }
           }
         }
       }
 
+      // Sort longest duration & largest file size FIRST, then highest resolution
       final List<VideoQualityOption> sorted = deduped.values.toList()
         ..sort((VideoQualityOption a, VideoQualityOption b) {
-          final int h = a.height.compareTo(b.height);
-          if (h != 0) return h;
-          return a.bandwidth.compareTo(b.bandwidth);
+          final int durCmp = b.durationSeconds.compareTo(a.durationSeconds);
+          if (durCmp != 0) return durCmp;
+          final int sizeCmp = (b.sizeMb ?? 0).compareTo(a.sizeMb ?? 0);
+          if (sizeCmp != 0) return sizeCmp;
+          final int hCmp = b.height.compareTo(a.height);
+          if (hCmp != 0) return hCmp;
+          return b.bandwidth.compareTo(a.bandwidth);
         });
 
       _detectedQualities
@@ -725,7 +787,7 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
 
     String customBaseName = _sanitizeBaseName(_pageTitle);
     String currentFolder = _downloadDirectoryPath;
-    int selectedIndex = _detectedQualities.length - 1;
+    int selectedIndex = 0;
 
     await showModalBottomSheet<void>(
       context: context,
@@ -948,6 +1010,11 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
                           final String sizeText = q.sizeMb != null
                               ? '${q.sizeMb!.toStringAsFixed(1)} MB'
                               : 'Auto size';
+                          final int durSec = q.durationSeconds > 0
+                              ? q.durationSeconds
+                              : _pageDurationSeconds;
+                          final String durText =
+                              durSec > 0 ? _formatDuration(durSec) : '--:--';
 
                           return InkWell(
                             onTap: () {
@@ -979,6 +1046,25 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
                                       ),
                                     ),
                                   ),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFE2E8F0),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      durText,
+                                      style: const TextStyle(
+                                        color: Color(0xFF0F172A),
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
                                   Container(
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 8,
