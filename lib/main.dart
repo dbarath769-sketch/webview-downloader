@@ -3,9 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:http/http.dart' as http;
+import 'package:material_ui/material_ui.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -65,17 +66,35 @@ class QuickSite {
   });
 }
 
-class HlsVariant {
+class VideoQualityOption {
   final String label;
   final String url;
-  final int bandwidth;
+  final bool isHls;
   final int height;
+  final int bandwidth;
+  final double? sizeMb;
 
-  const HlsVariant({
+  const VideoQualityOption({
     required this.label,
     required this.url,
-    required this.bandwidth,
+    required this.isHls,
     required this.height,
+    required this.bandwidth,
+    this.sizeMb,
+  });
+}
+
+class DetectedVideoInfo {
+  String title;
+  String? thumbnailUrl;
+  int durationSeconds;
+  final List<VideoQualityOption> qualities;
+
+  DetectedVideoInfo({
+    required this.title,
+    this.thumbnailUrl,
+    this.durationSeconds = 0,
+    required this.qualities,
   });
 }
 
@@ -92,9 +111,28 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
   static const Color _accentRed = Color(0xFFE11D48);
   static const Color _progressBlue = Color(0xFF38BDF8);
 
+  static const MethodChannel _storageChannel = MethodChannel(
+    'com.example.webview_downloader/storage',
+  );
+
   static const String _mobileUserAgent =
       'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+
+  static const List<String> _adKeywords = [
+    'ads',
+    'preroll',
+    'vast',
+    'doubleclick',
+    'googlesyndication',
+    'promo',
+    'banner',
+    'tracker',
+    'analytics',
+    'popunder',
+    'click',
+    'trailer',
+  ];
 
   static const List<QuickSite> _quickSites = [
     QuickSite(
@@ -138,16 +176,39 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
   int _pageProgress = 0;
   String _currentUrl = '';
 
-  final List<String> _detectedVideos = [];
-  final List<Map<String, dynamic>> _downloadTasks = [];
+  String _pageTitle = 'Video';
+  String? _pageThumbnailUrl;
+  int _pageDurationSeconds = 0;
+
+  final Set<String> _inspectedCandidateUrls = <String>{};
+  final List<VideoQualityOption> _detectedQualities = <VideoQualityOption>[];
+  final List<Map<String, dynamic>> _downloadTasks = <Map<String, dynamic>>[];
 
   int _maxParallelDownloads = 2;
   int _activeDownloads = 0;
-  bool _autoStartDownload = true;
+  String _downloadDirectoryPath = '/storage/emulated/0/Download';
 
   bool get _isDownloading =>
       _activeDownloads > 0 ||
-      _downloadTasks.any((task) => task['queued'] == true);
+      _downloadTasks.any((Map<String, dynamic> task) => task['queued'] == true);
+
+  @override
+  void initState() {
+    super.initState();
+    _requestInitialPermissions();
+  }
+
+  Future<void> _requestInitialPermissions() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _storageChannel.invokeMethod<bool>(
+        'requestStoragePermission',
+        <String, dynamic>{'openSettings': false},
+      );
+    } catch (_) {
+      // Ignore if running in widget test or unsupported environment.
+    }
+  }
 
   @override
   void dispose() {
@@ -176,6 +237,15 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
     return 'https://www.google.com/search?q=${Uri.encodeComponent(trimmed)}';
   }
 
+  void _resetDetectionForPage(String url) {
+    _currentUrl = url;
+    _pageTitle = 'Video';
+    _pageThumbnailUrl = null;
+    _pageDurationSeconds = 0;
+    _inspectedCandidateUrls.clear();
+    _detectedQualities.clear();
+  }
+
   void _loadUrl(String rawUrl) {
     final String target = _normalizeInputUrl(rawUrl);
     if (target.isEmpty) return;
@@ -183,9 +253,8 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
     _urlFocusNode.unfocus();
     setState(() {
       _showHome = false;
-      _currentUrl = target;
       _urlController.text = target;
-      _detectedVideos.clear();
+      _resetDetectionForPage(target);
     });
 
     if (_webViewController != null) {
@@ -196,16 +265,24 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
   }
 
   bool _isValidVideoUrl(String url) {
-    final String lower = url.toLowerCase();
+    final String lower = url.toLowerCase().trim();
     if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
       return false;
     }
-    if (lower.contains('.ts') && !lower.contains('.m3u8')) {
-      final Uri? uri = Uri.tryParse(lower);
-      if (uri != null && uri.path.endsWith('.ts')) {
+
+    for (final String kw in _adKeywords) {
+      if (lower.contains(kw)) {
         return false;
       }
     }
+
+    final Uri? parsed = Uri.tryParse(lower);
+    final String path = parsed?.path ?? lower;
+
+    if (path.endsWith('.ts') && !lower.contains('.m3u8')) {
+      return false;
+    }
+
     const List<String> ignoredExtensions = [
       '.jpg',
       '.jpeg',
@@ -220,9 +297,9 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
       '.woff2',
       '.ttf',
       '.json',
+      '.vtt',
+      '.srt',
     ];
-    final Uri? parsed = Uri.tryParse(lower);
-    final String path = parsed?.path ?? lower;
     for (final String ext in ignoredExtensions) {
       if (path.endsWith(ext)) {
         return false;
@@ -236,40 +313,82 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
         lower.contains('.m3u8?');
   }
 
-  void _addDetectedVideo(String url) {
-    final String cleaned = url.trim().replaceAll(r'\/', '/');
-    if (!_isValidVideoUrl(cleaned)) return;
-    if (!_detectedVideos.contains(cleaned)) {
-      setState(() {
-        _detectedVideos.add(cleaned);
-      });
-    }
+  Map<String, String> _requestHeaders() {
+    return <String, String>{
+      'User-Agent': _mobileUserAgent,
+      if (_currentUrl.isNotEmpty) 'Referer': _currentUrl,
+    };
   }
 
   Future<void> _scanPageForVideos(InAppWebViewController controller) async {
-    const String js = '''
+    const String js = r'''
       (function() {
         var found = new Set();
+        var title = '';
+        var thumb = '';
+        var duration = 0;
         try {
+          var ogTitle = document.querySelector('meta[property="og:title"]');
+          var h1 = document.querySelector('h1');
+          title = (ogTitle && ogTitle.content) ? ogTitle.content : (h1 && h1.innerText ? h1.innerText : document.title || '');
+
+          var ogImg = document.querySelector('meta[property="og:image"]');
+          var twImg = document.querySelector('meta[name="twitter:image"]');
+          thumb = (ogImg && ogImg.content) ? ogImg.content : (twImg && twImg.content ? twImg.content : '');
+
+          var ogDur = document.querySelector('meta[property="video:duration"]');
+          if (ogDur && ogDur.content) {
+            duration = parseInt(ogDur.content, 10) || 0;
+          }
+
+          var ogVid = document.querySelector('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"]');
+          if (ogVid && ogVid.content) found.add(ogVid.content);
+
           var videos = document.querySelectorAll('video');
           videos.forEach(function(v) {
             if (v.src) found.add(v.src);
             if (v.currentSrc) found.add(v.currentSrc);
+            if (!thumb && v.poster) thumb = v.poster;
+            if (!duration && v.duration && isFinite(v.duration)) {
+              duration = Math.round(v.duration);
+            }
           });
+
           var sources = document.querySelectorAll('video source, source');
           sources.forEach(function(s) {
             if (s.src) found.add(s.src);
           });
+
+          var ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
+          ldScripts.forEach(function(sc) {
+            try {
+              var obj = JSON.parse(sc.innerText);
+              var list = Array.isArray(obj) ? obj : [obj];
+              list.forEach(function(item) {
+                if (item && item.contentUrl) found.add(item.contentUrl);
+                if (item && !thumb && item.thumbnailUrl) {
+                  thumb = Array.isArray(item.thumbnailUrl) ? item.thumbnailUrl[0] : item.thumbnailUrl;
+                }
+                if (item && !title && item.name) title = item.name;
+              });
+            } catch (e) {}
+          });
+
           var html = document.documentElement ? document.documentElement.innerHTML : '';
-          var regex = /https?:\\\\/\\\\/[^"'\\\\s<>]+\\\\.(?:mp4|m3u8)(?:\\\\?[^"'\\\\s<>]*)?/gi;
+          var regex = /https?:\\?\/\\?\/[^"'\s<>\\]+?\.(?:mp4|m3u8)(?:\?[^"'\s<>\\]*)?/gi;
           var matches = html.match(regex);
           if (matches) {
             matches.forEach(function(m) {
-              found.add(m.replace(/\\\\\\//g, '/'));
+              found.add(m.replace(/\\\//g, '/'));
             });
           }
         } catch (e) {}
-        return JSON.stringify(Array.from(found));
+        return JSON.stringify({
+          title: (title || '').trim(),
+          thumb: (thumb || '').trim(),
+          duration: duration || 0,
+          urls: Array.from(found)
+        });
       })();
     ''';
 
@@ -279,10 +398,32 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
       final String rawString = result.toString();
       if (rawString.isEmpty || rawString == 'null') return;
       final dynamic decoded = jsonDecode(rawString);
-      if (decoded is List) {
-        for (final dynamic item in decoded) {
+      if (decoded is! Map) return;
+
+      final String extractedTitle = (decoded['title'] ?? '').toString().trim();
+      final String extractedThumb = (decoded['thumb'] ?? '').toString().trim();
+      final int extractedDur =
+          int.tryParse((decoded['duration'] ?? 0).toString()) ?? 0;
+
+      if (mounted) {
+        setState(() {
+          if (extractedTitle.isNotEmpty) {
+            _pageTitle = extractedTitle;
+          }
+          if (extractedThumb.startsWith('http')) {
+            _pageThumbnailUrl = extractedThumb;
+          }
+          if (extractedDur > _pageDurationSeconds) {
+            _pageDurationSeconds = extractedDur;
+          }
+        });
+      }
+
+      final dynamic urls = decoded['urls'];
+      if (urls is List) {
+        for (final dynamic item in urls) {
           if (item is String) {
-            _addDetectedVideo(item);
+            unawaited(_inspectAndAddCandidate(item));
           }
         }
       }
@@ -291,49 +432,72 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
     }
   }
 
-  Map<String, String> _requestHeaders() {
-    return {
-      'User-Agent': _mobileUserAgent,
-      if (_currentUrl.isNotEmpty) 'Referer': _currentUrl,
-    };
+  Future<void> _inspectAndAddCandidate(String rawUrl) async {
+    final String url = rawUrl.trim().replaceAll(r'\/', '/');
+    if (!_isValidVideoUrl(url)) return;
+    if (_inspectedCandidateUrls.contains(url)) return;
+    _inspectedCandidateUrls.add(url);
+
+    final String lower = url.toLowerCase();
+    if (lower.contains('.m3u8')) {
+      await _inspectHlsPlaylist(url);
+    } else if (lower.contains('.mp4')) {
+      await _inspectMp4Url(url);
+    }
   }
 
-  Future<List<HlsVariant>> _parseHlsVariants(String playlistUrl) async {
+  Future<int> _fetchHlsDurationSeconds(String mediaPlaylistUrl) async {
+    try {
+      final http.Response resp = await http.get(
+        Uri.parse(mediaPlaylistUrl),
+        headers: _requestHeaders(),
+      );
+      if (resp.statusCode < 200 || resp.statusCode >= 300) return 0;
+
+      double total = 0.0;
+      for (final String line in const LineSplitter().convert(resp.body)) {
+        final String trimmed = line.trim();
+        if (trimmed.startsWith('#EXTINF:')) {
+          final String durPart =
+              trimmed.substring(8).split(',').first.trim();
+          total += double.tryParse(durPart) ?? 0.0;
+        }
+      }
+      return total.round();
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  Future<void> _inspectHlsPlaylist(String playlistUrl) async {
     try {
       final http.Response response = await http.get(
         Uri.parse(playlistUrl),
         headers: _requestHeaders(),
       );
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        return [];
-      }
-      final List<String> lines = const LineSplitter().convert(response.body);
-      final List<HlsVariant> variants = [];
-      final Uri baseUri = Uri.parse(playlistUrl);
+      if (response.statusCode < 200 || response.statusCode >= 300) return;
 
+      final List<String> lines = const LineSplitter().convert(response.body);
+      final Uri baseUri = Uri.parse(playlistUrl);
+      final List<VideoQualityOption> parsedVariants = <VideoQualityOption>[];
+
+      bool isMaster = false;
       for (int i = 0; i < lines.length; i++) {
         final String line = lines[i].trim();
         if (line.startsWith('#EXT-X-STREAM-INF:')) {
+          isMaster = true;
           int bandwidth = 0;
           int height = 0;
-          String label = 'Auto';
 
-          final RegExp bwMatch = RegExp(r'BANDWIDTH=(\d+)').firstMatch(line) != null
-              ? RegExp(r'BANDWIDTH=(\d+)')
-              : RegExp(r'AVERAGE-BANDWIDTH=(\d+)');
-          final Match? bw = bwMatch.firstMatch(line);
-          if (bw != null) {
-            bandwidth = int.tryParse(bw.group(1) ?? '0') ?? 0;
+          final Match? bwMatch = RegExp(r'BANDWIDTH=(\d+)').firstMatch(line);
+          if (bwMatch != null) {
+            bandwidth = int.tryParse(bwMatch.group(1) ?? '0') ?? 0;
           }
 
-          final Match? res = RegExp(r'RESOLUTION=(\d+)x(\d+)').firstMatch(line);
-          if (res != null) {
-            final String w = res.group(1) ?? '';
-            final String h = res.group(2) ?? '';
-            height = int.tryParse(h) ?? 0;
-            label = '${h}p (${w}x$h)';
-          } else if (bandwidth > 0) {
-            label = '${(bandwidth / 1000).round()} kbps';
+          final Match? resMatch =
+              RegExp(r'RESOLUTION=(\d+)x(\d+)').firstMatch(line);
+          if (resMatch != null) {
+            height = int.tryParse(resMatch.group(2) ?? '0') ?? 0;
           }
 
           String? nextUrl;
@@ -345,261 +509,637 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
             }
           }
 
-          if (nextUrl != null) {
-            variants.add(
-              HlsVariant(
+          if (nextUrl != null && _isValidVideoUrl(nextUrl)) {
+            final String label = height > 0
+                ? '${height}P'
+                : _inferResolutionLabel(nextUrl, bandwidth);
+            parsedVariants.add(
+              VideoQualityOption(
                 label: label,
                 url: nextUrl,
+                isHls: true,
+                height: height > 0 ? height : _inferHeightFromLabel(label),
                 bandwidth: bandwidth,
-                height: height,
               ),
             );
           }
         }
       }
 
-      variants.sort((a, b) {
-        final int heightCmp = b.height.compareTo(a.height);
-        if (heightCmp != 0) return heightCmp;
-        return b.bandwidth.compareTo(a.bandwidth);
-      });
-      return variants;
-    } catch (_) {
-      return [];
-    }
-  }
+      if (isMaster && parsedVariants.isNotEmpty) {
+        final int durationSec =
+            await _fetchHlsDurationSeconds(parsedVariants.first.url);
+        if (durationSec > 0 && durationSec < 15) {
+          return;
+        }
+        if (durationSec > _pageDurationSeconds) {
+          _pageDurationSeconds = durationSec;
+        }
 
-  String _pickBestVideoUrl() {
-    final List<String> mp4s = _detectedVideos
-        .where((u) => u.toLowerCase().contains('.mp4'))
-        .toList();
-    if (mp4s.isNotEmpty) return mp4s.first;
-    return _detectedVideos.first;
-  }
+        final int effectiveDuration =
+            _pageDurationSeconds > 0 ? _pageDurationSeconds : durationSec;
 
-  Future<void> _onFabPressed() async {
-    if (_detectedVideos.isEmpty) {
-      _openDownloadsPage();
-      return;
-    }
+        final List<VideoQualityOption> sizedVariants = parsedVariants.map((v) {
+          double? sizeMb;
+          if (v.bandwidth > 0 && effectiveDuration > 0) {
+            sizeMb = (v.bandwidth * effectiveDuration / 8) / (1024 * 1024);
+          }
+          return VideoQualityOption(
+            label: v.label,
+            url: v.url,
+            isHls: true,
+            height: v.height,
+            bandwidth: v.bandwidth,
+            sizeMb: sizeMb,
+          );
+        }).toList();
 
-    if (_autoStartDownload) {
-      final String chosen = _pickBestVideoUrl();
-      if (chosen.toLowerCase().contains('.m3u8')) {
-        final List<HlsVariant> variants = await _parseHlsVariants(chosen);
-        final String bestHls =
-            variants.isNotEmpty ? variants.first.url : chosen;
-        _enqueueDownload(bestHls);
+        _mergeDetectedQualities(sizedVariants);
       } else {
-        _enqueueDownload(chosen);
-      }
-      return;
-    }
+        // Direct media playlist
+        double total = 0.0;
+        for (final String line in lines) {
+          final String trimmed = line.trim();
+          if (trimmed.startsWith('#EXTINF:')) {
+            final String durPart =
+                trimmed.substring(8).split(',').first.trim();
+            total += double.tryParse(durPart) ?? 0.0;
+          }
+        }
+        final int durationSec = total.round();
+        if (durationSec > 0 && durationSec < 15) {
+          return;
+        }
+        if (durationSec > _pageDurationSeconds) {
+          _pageDurationSeconds = durationSec;
+        }
 
-    await _showDetectedVideosSheet();
+        final String label = _inferResolutionLabel(playlistUrl, 0);
+        _mergeDetectedQualities(<VideoQualityOption>[
+          VideoQualityOption(
+            label: label,
+            url: playlistUrl,
+            isHls: true,
+            height: _inferHeightFromLabel(label),
+            bandwidth: 0,
+            sizeMb: null,
+          ),
+        ]);
+      }
+    } catch (_) {
+      // Ignore unreachable playlists.
+    }
   }
 
-  Future<void> _showDetectedVideosSheet() async {
+  Future<void> _inspectMp4Url(String mp4Url) async {
+    try {
+      final http.Response headResp = await http
+          .head(Uri.parse(mp4Url), headers: _requestHeaders())
+          .timeout(const Duration(seconds: 6));
+      if (headResp.statusCode >= 400) return;
+
+      final int contentLength =
+          int.tryParse(headResp.headers['content-length'] ?? '0') ?? 0;
+      if (contentLength > 0 && contentLength < 300 * 1024) {
+        return;
+      }
+
+      final String label = _inferResolutionLabel(mp4Url, 0);
+      final double? sizeMb =
+          contentLength > 0 ? contentLength / (1024 * 1024) : null;
+
+      _mergeDetectedQualities(<VideoQualityOption>[
+        VideoQualityOption(
+          label: label,
+          url: mp4Url,
+          isHls: false,
+          height: _inferHeightFromLabel(label),
+          bandwidth: 0,
+          sizeMb: sizeMb,
+        ),
+      ]);
+    } catch (_) {
+      // Ignore failed HEAD requests.
+    }
+  }
+
+  String _inferResolutionLabel(String url, int bandwidth) {
+    final Match? m =
+        RegExp(r'(\d{3,4})p', caseSensitive: false).firstMatch(url);
+    if (m != null) {
+      return '${m.group(1)}P';
+    }
+    if (bandwidth >= 4000000) return '1080P';
+    if (bandwidth >= 2000000) return '720P';
+    if (bandwidth >= 900000) return '480P';
+    if (bandwidth >= 400000) return '360P';
+    if (bandwidth > 0) return '240P';
+    return 'HD';
+  }
+
+  int _inferHeightFromLabel(String label) {
+    final Match? m = RegExp(r'(\d+)').firstMatch(label);
+    return m != null ? (int.tryParse(m.group(1) ?? '0') ?? 0) : 720;
+  }
+
+  void _mergeDetectedQualities(List<VideoQualityOption> incoming) {
     if (!mounted) return;
+    setState(() {
+      final Map<String, VideoQualityOption> deduped =
+          <String, VideoQualityOption>{
+        for (final VideoQualityOption q in _detectedQualities) q.label: q,
+      };
+
+      for (final VideoQualityOption next in incoming) {
+        final VideoQualityOption? existing = deduped[next.label];
+        if (existing == null) {
+          deduped[next.label] = next;
+        } else {
+          // Prefer HLS master/sized or higher bandwidth/size
+          final double nextScore = (next.sizeMb ?? 0) + next.bandwidth / 1000000;
+          final double existScore =
+              (existing.sizeMb ?? 0) + existing.bandwidth / 1000000;
+          if (nextScore > existScore) {
+            deduped[next.label] = next;
+          }
+        }
+      }
+
+      final List<VideoQualityOption> sorted = deduped.values.toList()
+        ..sort((VideoQualityOption a, VideoQualityOption b) {
+          final int h = a.height.compareTo(b.height);
+          if (h != 0) return h;
+          return a.bandwidth.compareTo(b.bandwidth);
+        });
+
+      _detectedQualities
+        ..clear()
+        ..addAll(sorted);
+    });
+  }
+
+  String _formatDuration(int totalSeconds) {
+    if (totalSeconds <= 0) return '00:00';
+    final int hours = totalSeconds ~/ 3600;
+    final int minutes = (totalSeconds % 3600) ~/ 60;
+    final int seconds = totalSeconds % 60;
+    if (hours > 0) {
+      return '$hours:${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
+    }
+    return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
+  }
+
+  Future<String> _getStorageSummaryText() async {
+    try {
+      final Map<dynamic, dynamic>? info =
+          await _storageChannel.invokeMapMethod<dynamic, dynamic>(
+        'getStorageInfo',
+        <String, dynamic>{'path': _downloadDirectoryPath},
+      );
+      if (info == null) return 'Public Downloads';
+      final int freeBytes = (info['freeBytes'] as num?)?.toInt() ?? 0;
+      final int totalBytes = (info['totalBytes'] as num?)?.toInt() ?? 0;
+      if (totalBytes <= 0) return 'Public Downloads';
+      final double freeGb = freeBytes / (1024 * 1024 * 1024);
+      final double totalGb = totalBytes / (1024 * 1024 * 1024);
+      return '${freeGb.toStringAsFixed(1)}GB FREE / ${totalGb.toStringAsFixed(1)}GB';
+    } catch (_) {
+      return 'Public Downloads';
+    }
+  }
+
+  String _sanitizeBaseName(String raw) {
+    final String cleaned =
+        raw.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+    if (cleaned.isEmpty) {
+      return 'video_${DateTime.now().millisecondsSinceEpoch}';
+    }
+    return cleaned.length > 80 ? cleaned.substring(0, 80) : cleaned;
+  }
+
+  Future<void> _showVidMateQualityPicker() async {
+    if (_detectedQualities.isEmpty || !mounted) return;
+
+    final String storageSummary = await _getStorageSummaryText();
+    if (!mounted) return;
+
+    String customBaseName = _sanitizeBaseName(_pageTitle);
+    String currentFolder = _downloadDirectoryPath;
+    int selectedIndex = _detectedQualities.length - 1;
+
     await showModalBottomSheet<void>(
       context: context,
-      backgroundColor: _cardColor,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
       ),
       builder: (BuildContext sheetContext) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+        return StatefulBuilder(
+          builder: (BuildContext context, StateSetter setSheetState) {
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 18),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Icon(Icons.video_collection, color: _accentRed),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Detected Videos (${_detectedVideos.length})',
-                      style: const TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
+                    // Header Row: Thumbnail + Duration badge | Title | Rename
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Stack(
+                          children: [
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(10),
+                              child: Container(
+                                width: 96,
+                                height: 64,
+                                color: const Color(0xFFE2E8F0),
+                                child: _pageThumbnailUrl != null
+                                    ? Image.network(
+                                        _pageThumbnailUrl!,
+                                        fit: BoxFit.cover,
+                                        errorBuilder: (_, _, _) => const Icon(
+                                          Icons.movie_rounded,
+                                          color: Color(0xFF64748B),
+                                          size: 30,
+                                        ),
+                                      )
+                                    : const Icon(
+                                        Icons.movie_rounded,
+                                        color: Color(0xFF64748B),
+                                        size: 30,
+                                      ),
+                              ),
+                            ),
+                            if (_pageDurationSeconds > 0)
+                              Positioned(
+                                right: 4,
+                                bottom: 4,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 5,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.78),
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    _formatDuration(_pageDurationSeconds),
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                customBaseName,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Color(0xFF0F172A),
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '$customBaseName.mp4',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Color(0xFF64748B),
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () async {
+                            final String? renamed = await _showRenameDialog(
+                              sheetContext,
+                              customBaseName,
+                            );
+                            if (renamed != null && renamed.trim().isNotEmpty) {
+                              setSheetState(() {
+                                customBaseName = _sanitizeBaseName(renamed);
+                              });
+                            }
+                          },
+                          child: const Text(
+                            'Rename',
+                            style: TextStyle(
+                              color: Color(0xFF0284C7),
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    const Divider(color: Color(0xFFE2E8F0), height: 1),
+                    const SizedBox(height: 10),
+
+                    // Storage Path Row
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.folder_outlined,
+                          color: Color(0xFF475569),
+                          size: 20,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                currentFolder,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Color(0xFF0F172A),
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              Text(
+                                storageSummary,
+                                style: const TextStyle(
+                                  color: Color(0xFF64748B),
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () async {
+                            final String? updatedPath =
+                                await _showChangeFolderDialog(
+                              sheetContext,
+                              currentFolder,
+                            );
+                            if (updatedPath != null &&
+                                updatedPath.trim().isNotEmpty) {
+                              setSheetState(() {
+                                currentFolder = updatedPath.trim();
+                                _downloadDirectoryPath = currentFolder;
+                              });
+                            }
+                          },
+                          child: const Text(
+                            'Change',
+                            style: TextStyle(
+                              color: Color(0xFF0284C7),
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    const Divider(color: Color(0xFFE2E8F0), height: 1),
+                    const SizedBox(height: 12),
+
+                    // Video Quality Section Header
+                    const Row(
+                      children: [
+                        Icon(
+                          Icons.videocam_rounded,
+                          color: _accentRed,
+                          size: 20,
+                        ),
+                        SizedBox(width: 8),
+                        Text(
+                          'Video',
+                          style: TextStyle(
+                            color: Color(0xFF0F172A),
+                            fontSize: 15,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+
+                    // Radio-button quality list
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 230),
+                      child: ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: _detectedQualities.length,
+                        itemBuilder: (BuildContext context, int index) {
+                          final VideoQualityOption q =
+                              _detectedQualities[index];
+                          final bool isSelected = selectedIndex == index;
+                          final String sizeText = q.sizeMb != null
+                              ? '${q.sizeMb!.toStringAsFixed(1)} MB'
+                              : 'Auto size';
+
+                          return InkWell(
+                            onTap: () {
+                              setSheetState(() {
+                                selectedIndex = index;
+                              });
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 6),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    isSelected
+                                        ? Icons.radio_button_checked
+                                        : Icons.radio_button_unchecked,
+                                    color: isSelected
+                                        ? _accentRed
+                                        : const Color(0xFF94A3B8),
+                                    size: 22,
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Text(
+                                      q.label,
+                                      style: const TextStyle(
+                                        color: Color(0xFF0F172A),
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFF1F5F9),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: const Text(
+                                      'mp4',
+                                      style: TextStyle(
+                                        color: Color(0xFF475569),
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Text(
+                                    sizeText,
+                                    style: const TextStyle(
+                                      color: Color(0xFF475569),
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+
+                    // Full-width pill-shaped red DOWNLOAD button
+                    SizedBox(
+                      width: double.infinity,
+                      height: 48,
+                      child: ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: _accentRed,
+                          foregroundColor: Colors.white,
+                          shape: const StadiumBorder(),
+                          elevation: 0,
+                        ),
+                        onPressed: () {
+                          final VideoQualityOption chosen =
+                              _detectedQualities[selectedIndex];
+                          Navigator.of(sheetContext).pop();
+                          _enqueueDownload(
+                            chosen,
+                            fileName: '$customBaseName.mp4',
+                            targetDirectory: currentFolder,
+                          );
+                        },
+                        child: const Text(
+                          'DOWNLOAD',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.bold,
+                            letterSpacing: 0.8,
+                          ),
+                        ),
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 12),
-                Flexible(
-                  child: ListView.separated(
-                    shrinkWrap: true,
-                    itemCount: _detectedVideos.length,
-                    separatorBuilder: (_, _) => const Divider(height: 12),
-                    itemBuilder: (BuildContext context, int index) {
-                      final String videoUrl = _detectedVideos[index];
-                      final bool isHls =
-                          videoUrl.toLowerCase().contains('.m3u8');
-                      return ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        leading: CircleAvatar(
-                          backgroundColor: _bgColor,
-                          child: Icon(
-                            isHls ? Icons.hd : Icons.movie,
-                            color: isHls ? _progressBlue : _accentRed,
-                          ),
-                        ),
-                        title: Text(
-                          isHls ? 'HLS Stream (.m3u8)' : 'MP4 Video (.mp4)',
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        subtitle: Text(
-                          videoUrl,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: Colors.white60,
-                          ),
-                        ),
-                        trailing: ElevatedButton(
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: _accentRed,
-                            foregroundColor: Colors.white,
-                          ),
-                          onPressed: () async {
-                            Navigator.of(sheetContext).pop();
-                            if (isHls) {
-                              await _showHlsQualityPicker(videoUrl);
-                            } else {
-                              _enqueueDownload(videoUrl);
-                            }
-                          },
-                          child: Text(isHls ? 'Quality' : 'Download'),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         );
       },
     );
   }
 
-  Future<void> _showHlsQualityPicker(String m3u8Url) async {
-    if (!mounted) return;
-    showDialog<void>(
+  Future<String?> _showRenameDialog(
+    BuildContext context,
+    String initialName,
+  ) async {
+    final TextEditingController controller =
+        TextEditingController(text: initialName);
+    return showDialog<String>(
       context: context,
-      barrierDismissible: false,
-      builder: (_) => const Center(
-        child: CircularProgressIndicator(color: _accentRed),
-      ),
-    );
-
-    final List<HlsVariant> variants = await _parseHlsVariants(m3u8Url);
-    if (!mounted) return;
-    Navigator.of(context, rootNavigator: true).pop();
-
-    if (variants.isEmpty) {
-      _enqueueDownload(m3u8Url);
-      return;
-    }
-
-    await showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: _cardColor,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (BuildContext sheetContext) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Select HLS Quality',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 12),
-                Flexible(
-                  child: ListView.builder(
-                    shrinkWrap: true,
-                    itemCount: variants.length,
-                    itemBuilder: (BuildContext context, int index) {
-                      final HlsVariant v = variants[index];
-                      return ListTile(
-                        leading: const Icon(Icons.high_quality,
-                            color: _progressBlue),
-                        title: Text(v.label),
-                        subtitle: Text(
-                          v.bandwidth > 0
-                              ? '${(v.bandwidth / 1000).round()} kbps'
-                              : 'HLS Playlist',
-                          style: const TextStyle(color: Colors.white60),
-                        ),
-                        trailing: const Icon(Icons.download_rounded,
-                            color: _accentRed),
-                        onTap: () {
-                          Navigator.of(sheetContext).pop();
-                          _enqueueDownload(v.url);
-                        },
-                      );
-                    },
-                  ),
-                ),
-              ],
+      builder: (BuildContext dialogContext) {
+        return AlertDialog(
+          backgroundColor: _cardColor,
+          title: const Text('Rename Video'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            decoration: const InputDecoration(
+              hintText: 'Enter file name (without .mp4)',
             ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: _accentRed),
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(controller.text),
+              child: const Text('Save'),
+            ),
+          ],
         );
       },
     );
   }
 
-  String _buildFileName(String url) {
-    final int timestamp = DateTime.now().millisecondsSinceEpoch;
-    final bool isHls = url.toLowerCase().contains('.m3u8');
-    final Uri? uri = Uri.tryParse(url);
-    String base = 'video_$timestamp';
-    if (uri != null && uri.pathSegments.isNotEmpty) {
-      final String last = uri.pathSegments.last;
-      if (last.isNotEmpty && last.length <= 40) {
-        base = last.replaceAll(RegExp(r'\.(mp4|m3u8)$', caseSensitive: false), '');
-      }
-    }
-    if (base.trim().isEmpty) {
-      base = 'video_$timestamp';
-    }
-    final String ext = isHls ? 'ts' : 'mp4';
-    return '${base}_$timestamp.$ext';
+  Future<String?> _showChangeFolderDialog(
+    BuildContext context,
+    String initialFolder,
+  ) async {
+    final TextEditingController controller =
+        TextEditingController(text: initialFolder);
+    return showDialog<String>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return AlertDialog(
+          backgroundColor: _cardColor,
+          title: const Text('Download Folder'),
+          content: TextField(
+            controller: controller,
+            decoration: const InputDecoration(
+              hintText: '/storage/emulated/0/Download',
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: _accentRed),
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(controller.text),
+              child: const Text('Use Folder'),
+            ),
+          ],
+        );
+      },
+    );
   }
 
-  Future<String> _getPublicDownloadPath(String fileName) async {
-    final String safeName = fileName.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-    if (Platform.isAndroid) {
-      try {
-        final Directory downloadsDir = Directory('/storage/emulated/0/Download');
-        if (!await downloadsDir.exists()) {
-          await downloadsDir.create(recursive: true);
-        }
-        return '${downloadsDir.path}/$safeName';
-      } catch (_) {
-        // Fall back to app documents directory if public storage is unavailable.
-      }
-    }
-    final Directory docsDir = await getApplicationDocumentsDirectory();
-    return '${docsDir.path}/$safeName';
-  }
-
-  void _enqueueDownload(String url) {
-    final String fileName = _buildFileName(url);
-    final Map<String, dynamic> task = {
-      'url': url,
-      'name': fileName,
-      'path': '',
+  void _enqueueDownload(
+    VideoQualityOption option, {
+    required String fileName,
+    required String targetDirectory,
+  }) {
+    final String safeName =
+        fileName.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final Map<String, dynamic> task = <String, dynamic>{
+      'url': option.url,
+      'isHls': option.isHls,
+      'quality': option.label,
+      'name': safeName,
+      'dir': targetDirectory,
+      'path': '$targetDirectory/$safeName',
       'progress': 0.0,
       'status': 'Queued (Waiting...)',
       'queued': true,
@@ -613,7 +1153,7 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Added to downloads: $fileName'),
+          content: Text('Queued: $safeName (${option.label})'),
           action: SnackBarAction(
             label: 'VIEW',
             textColor: _progressBlue,
@@ -640,29 +1180,104 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
       _activeDownloads++;
       _notifyTasksChanged();
 
-      _executeDownload(task);
+      unawaited(_executeDownload(task));
+    }
+  }
+
+  Future<String> _publishToPublicDownloads(
+    File tempOrDirectFile,
+    String targetDirPath,
+    String fileName,
+  ) async {
+    if (!await tempOrDirectFile.exists() ||
+        await tempOrDirectFile.length() == 0) {
+      throw Exception('Downloaded file is empty');
+    }
+
+    final Directory targetDir = Directory(targetDirPath);
+    try {
+      if (!await targetDir.exists()) {
+        await targetDir.create(recursive: true);
+      }
+      final String directPath = '${targetDir.path}/$fileName';
+      if (tempOrDirectFile.path != directPath) {
+        await tempOrDirectFile.copy(directPath);
+        await tempOrDirectFile.delete();
+      }
+      final File finalFile = File(directPath);
+      if (!await finalFile.exists() || await finalFile.length() == 0) {
+        throw Exception('Final file verification failed');
+      }
+      await _triggerMediaScanner(directPath);
+      return directPath;
+    } catch (_) {
+      // Scoped storage fallback via MediaStore.Downloads on Android 10+
+      final String? mediaStorePath = await _storageChannel.invokeMethod<String>(
+        'saveToMediaStoreDownloads',
+        <String, dynamic>{
+          'sourcePath': tempOrDirectFile.path,
+          'fileName': fileName,
+        },
+      );
+      if (await tempOrDirectFile.exists()) {
+        await tempOrDirectFile.delete();
+      }
+      if (mediaStorePath == null || mediaStorePath.isEmpty) {
+        throw Exception('Failed to save to public Downloads');
+      }
+      return mediaStorePath;
+    }
+  }
+
+  Future<void> _triggerMediaScanner(String path) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _storageChannel.invokeMethod<bool>(
+        'scanFile',
+        <String, dynamic>{'path': path},
+      );
+    } catch (_) {
+      // Ignore scanner errors on non-Android platforms.
     }
   }
 
   Future<void> _executeDownload(Map<String, dynamic> task) async {
     final String url = task['url'] as String;
+    final bool isHls = task['isHls'] == true;
     final String fileName = task['name'] as String;
+    final String targetDir = task['dir'] as String;
+
+    final Directory tempRoot = await getTemporaryDirectory();
+    final File stagedFile = File(
+      '${tempRoot.path}/dl_${DateTime.now().millisecondsSinceEpoch}_$fileName',
+    );
 
     try {
-      final String savePath = await _getPublicDownloadPath(fileName);
-      task['path'] = savePath;
-
-      if (url.toLowerCase().contains('.m3u8')) {
-        await _downloadAndMergeHls(url, savePath, task);
+      if (isHls || url.toLowerCase().contains('.m3u8')) {
+        await _downloadAndMergeHls(url, stagedFile, task);
       } else {
-        await _downloadDirectMp4(url, savePath, task);
+        await _downloadDirectMp4(url, stagedFile, task);
       }
 
+      if (!await stagedFile.exists() || await stagedFile.length() == 0) {
+        throw Exception('Output video file is 0 bytes');
+      }
+
+      final String publicPath = await _publishToPublicDownloads(
+        stagedFile,
+        targetDir,
+        fileName,
+      );
+
+      task['path'] = publicPath;
       task['progress'] = 1.0;
       task['status'] = 'Completed';
       task['done'] = true;
       task['error'] = false;
     } catch (e) {
+      if (await stagedFile.exists()) {
+        await stagedFile.delete();
+      }
       task['status'] = 'Failed: $e';
       task['error'] = true;
       task['done'] = false;
@@ -675,13 +1290,13 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
 
   Future<void> _downloadDirectMp4(
     String url,
-    String savePath,
+    File outputFile,
     Map<String, dynamic> task,
   ) async {
     final Dio dio = Dio();
     await dio.download(
       url,
-      savePath,
+      outputFile.path,
       options: Options(
         headers: _requestHeaders(),
         followRedirects: true,
@@ -691,7 +1306,8 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
         if (total > 0) {
           final double pct = (received / total).clamp(0.0, 1.0);
           task['progress'] = pct;
-          task['status'] = '${(pct * 100).toStringAsFixed(1)}%';
+          task['status'] =
+              '${(pct * 100).toStringAsFixed(1)}% (${(received / (1024 * 1024)).toStringAsFixed(1)} MB)';
         } else {
           final double mb = received / (1024 * 1024);
           task['status'] = '${mb.toStringAsFixed(1)} MB';
@@ -703,26 +1319,20 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
 
   Future<void> _downloadAndMergeHls(
     String m3u8Url,
-    String savePath,
+    File outputFile,
     Map<String, dynamic> task,
   ) async {
-    String targetPlaylistUrl = m3u8Url;
-    final List<HlsVariant> masterVariants = await _parseHlsVariants(m3u8Url);
-    if (masterVariants.isNotEmpty) {
-      targetPlaylistUrl = masterVariants.first.url;
-    }
-
     final http.Response playlistResp = await http.get(
-      Uri.parse(targetPlaylistUrl),
+      Uri.parse(m3u8Url),
       headers: _requestHeaders(),
     );
     if (playlistResp.statusCode < 200 || playlistResp.statusCode >= 300) {
       throw Exception('Playlist HTTP ${playlistResp.statusCode}');
     }
 
-    final Uri baseUri = Uri.parse(targetPlaylistUrl);
+    final Uri baseUri = Uri.parse(m3u8Url);
     final List<String> lines = const LineSplitter().convert(playlistResp.body);
-    final List<String> segmentUrls = [];
+    final List<String> segmentUrls = <String>[];
 
     for (final String rawLine in lines) {
       final String line = rawLine.trim();
@@ -734,30 +1344,51 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
       throw Exception('No video segments found in HLS playlist');
     }
 
-    final File outFile = File(savePath);
-    final IOSink sink = outFile.openWrite(mode: FileMode.writeOnly);
+    final Directory tempDir = await getTemporaryDirectory();
+    final Directory chunkDir = Directory(
+      '${tempDir.path}/hls_chunks_${DateTime.now().millisecondsSinceEpoch}',
+    );
+    await chunkDir.create(recursive: true);
 
+    final List<File> chunkFiles = <File>[];
     try {
       for (int i = 0; i < segmentUrls.length; i++) {
         final http.Response segResp = await http.get(
           Uri.parse(segmentUrls[i]),
           headers: _requestHeaders(),
         );
-        if (segResp.statusCode >= 200 && segResp.statusCode < 300) {
-          sink.add(segResp.bodyBytes);
-        } else {
+        if (segResp.statusCode < 200 || segResp.statusCode >= 300) {
           throw Exception('Segment ${i + 1} HTTP ${segResp.statusCode}');
         }
 
-        final double progress = (i + 1) / segmentUrls.length;
+        final File chunkFile = File('${chunkDir.path}/seg_$i.ts');
+        await chunkFile.writeAsBytes(segResp.bodyBytes, flush: true);
+        chunkFiles.add(chunkFile);
+
+        final double progress = ((i + 1) / segmentUrls.length) * 0.95;
         task['progress'] = progress;
         task['status'] =
-            '${(progress * 100).toStringAsFixed(0)}% (${i + 1}/${segmentUrls.length})';
+            '${(progress * 100).toStringAsFixed(0)}% (${i + 1}/${segmentUrls.length} segments)';
         _notifyTasksChanged();
       }
-      await sink.flush();
+
+      task['status'] = 'Merging into playable MP4...';
+      _notifyTasksChanged();
+
+      final IOSink sink = outputFile.openWrite(mode: FileMode.writeOnly);
+      try {
+        for (final File chunk in chunkFiles) {
+          final List<int> bytes = await chunk.readAsBytes();
+          sink.add(bytes);
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
     } finally {
-      await sink.close();
+      if (await chunkDir.exists()) {
+        await chunkDir.delete(recursive: true);
+      }
     }
   }
 
@@ -806,7 +1437,7 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
                     final double progress =
                         (task['progress'] as num?)?.toDouble() ?? 0.0;
                     final String status = task['status']?.toString() ?? '';
-                    final String name = task['name']?.toString() ?? 'video';
+                    final String name = task['name']?.toString() ?? 'video.mp4';
                     final String path = task['path']?.toString() ?? '';
 
                     IconData statusIcon = Icons.downloading_rounded;
@@ -861,9 +1492,19 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
                                     onPressed: () => OpenFilex.open(path),
                                     child: const Text('OPEN'),
                                   ),
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.delete_outline,
+                                    color: Colors.white54,
+                                  ),
+                                  onPressed: () {
+                                    _downloadTasks.removeAt(index);
+                                    _notifyTasksChanged();
+                                  },
+                                ),
                               ],
                             ),
-                            const SizedBox(height: 10),
+                            const SizedBox(height: 8),
                             ClipRRect(
                               borderRadius: BorderRadius.circular(6),
                               child: LinearProgressIndicator(
@@ -924,7 +1565,7 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             const Text(
-                              'Max Parallel Downloads',
+                              'Max Parallel Downloads (Queue)',
                               style: TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.bold,
@@ -976,23 +1617,66 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(14),
                       ),
-                      child: SwitchListTile(
+                      child: ListTile(
+                        leading: const Icon(
+                          Icons.folder_outlined,
+                          color: _progressBlue,
+                        ),
                         title: const Text(
-                          'Auto-start download on tap',
+                          'Default Download Path',
+                          style: TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                        subtitle: Text(
+                          _downloadDirectoryPath,
+                          style: const TextStyle(color: Colors.white70),
+                        ),
+                        trailing: TextButton(
+                          onPressed: () async {
+                            final String? updated =
+                                await _showChangeFolderDialog(
+                              context,
+                              _downloadDirectoryPath,
+                            );
+                            if (updated != null &&
+                                updated.trim().isNotEmpty) {
+                              setState(() {
+                                _downloadDirectoryPath = updated.trim();
+                              });
+                              setLocalState(() {});
+                            }
+                          },
+                          child: const Text('Change'),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Card(
+                      color: _cardColor,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: ListTile(
+                        leading: const Icon(
+                          Icons.verified_user_outlined,
+                          color: Colors.greenAccent,
+                        ),
+                        title: const Text(
+                          'Storage Access Permission',
                           style: TextStyle(fontWeight: FontWeight.bold),
                         ),
                         subtitle: const Text(
-                          'Immediately download best available quality without showing a picker.',
-                          style: TextStyle(color: Colors.white60, fontSize: 13),
+                          'Grant direct access to public Downloads on Android 11+.',
+                          style: TextStyle(color: Colors.white60, fontSize: 12),
                         ),
-                        activeThumbColor: _accentRed,
-                        value: _autoStartDownload,
-                        onChanged: (bool val) {
-                          setState(() {
-                            _autoStartDownload = val;
-                          });
-                          setLocalState(() {});
-                        },
+                        trailing: TextButton(
+                          onPressed: () async {
+                            await _storageChannel.invokeMethod<bool>(
+                              'requestStoragePermission',
+                              <String, dynamic>{'openSettings': true},
+                            );
+                          },
+                          child: const Text('Grant'),
+                        ),
                       ),
                     ),
                   ],
@@ -1083,6 +1767,8 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
 
   @override
   Widget build(BuildContext context) {
+    final bool showVideoFab = !_showHome && _detectedQualities.isNotEmpty;
+
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (bool didPop, dynamic result) async {
@@ -1095,7 +1781,7 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
           }
           setState(() {
             _showHome = true;
-            _detectedVideos.clear();
+            _resetDetectionForPage('');
           });
         }
       },
@@ -1109,6 +1795,7 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
             onPressed: () {
               setState(() {
                 _showHome = true;
+                _resetDetectionForPage('');
               });
             },
           ),
@@ -1211,9 +1898,8 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
                 onLoadStart: (InAppWebViewController controller, WebUri? url) {
                   final String urlStr = url?.toString() ?? '';
                   setState(() {
-                    _currentUrl = urlStr;
                     _urlController.text = urlStr;
-                    _detectedVideos.clear();
+                    _resetDetectionForPage(urlStr);
                   });
                 },
                 onProgressChanged:
@@ -1228,58 +1914,30 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
                 ) {
                   final String resUrl = resource.url?.toString() ?? '';
                   if (resUrl.isNotEmpty) {
-                    _addDetectedVideo(resUrl);
+                    unawaited(_inspectAndAddCandidate(resUrl));
                   }
                 },
                 onLoadStop:
                     (InAppWebViewController controller, WebUri? url) async {
                   final String urlStr = url?.toString() ?? '';
                   if (urlStr.isNotEmpty) {
-                    _addDetectedVideo(urlStr);
                     setState(() {
                       _currentUrl = urlStr;
                       _urlController.text = urlStr;
                     });
+                    unawaited(_inspectAndAddCandidate(urlStr));
                   }
                   await _scanPageForVideos(controller);
                 },
               ),
-        floatingActionButton: FloatingActionButton(
-          backgroundColor: _accentRed,
-          foregroundColor: Colors.white,
-          onPressed: _onFabPressed,
-          child: Stack(
-            clipBehavior: Clip.none,
-            alignment: Alignment.center,
-            children: [
-              const Icon(Icons.download_rounded, size: 28),
-              if (_detectedVideos.isNotEmpty)
-                Positioned(
-                  right: -10,
-                  top: -10,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: _progressBlue,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: _bgColor, width: 1.5),
-                    ),
-                    child: Text(
-                      '${_detectedVideos.length}',
-                      style: const TextStyle(
-                        color: _bgColor,
-                        fontSize: 11,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
+        floatingActionButton: showVideoFab
+            ? FloatingActionButton(
+                backgroundColor: _accentRed,
+                foregroundColor: Colors.white,
+                onPressed: _showVidMateQualityPicker,
+                child: const Icon(Icons.download_rounded, size: 28),
+              )
+            : null,
       ),
     );
   }
