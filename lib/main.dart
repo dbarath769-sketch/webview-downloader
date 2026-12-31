@@ -1329,16 +1329,34 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
     }
   }
 
-  Future<Map<String, String>> _buildDownloadHeaders(String url) async {
-    final Map<String, String> headers = _requestHeaders();
+  Future<Map<String, String>> _buildDownloadHeaders(String targetUrl) async {
+    final String referer = _currentUrl.isNotEmpty ? _currentUrl : targetUrl;
+    final Uri? refUri = Uri.tryParse(referer);
+    final Map<String, String> headers = <String, String>{
+      'User-Agent': _mobileUserAgent,
+      'Referer': referer,
+      if (refUri != null && refUri.hasScheme && refUri.host.isNotEmpty)
+        'Origin': '${refUri.scheme}://${refUri.host}',
+      'Connection': 'keep-alive',
+    };
+
     try {
       final CookieManager cookieManager = CookieManager.instance();
-      final List<Cookie> cookies = await cookieManager.getCookies(
-        url: WebUri(url),
-      );
-      if (cookies.isNotEmpty) {
-        headers['Cookie'] = cookies
-            .map((Cookie c) => '${c.name}=${c.value}')
+      final Map<String, String> cookieMap = <String, String>{};
+      for (final String candidateUrl in <String>{
+        if (_currentUrl.isNotEmpty) _currentUrl,
+        targetUrl,
+      }) {
+        final List<Cookie> cookies = await cookieManager.getCookies(
+          url: WebUri(candidateUrl),
+        );
+        for (final Cookie c in cookies) {
+          cookieMap[c.name] = c.value.toString();
+        }
+      }
+      if (cookieMap.isNotEmpty) {
+        headers['Cookie'] = cookieMap.entries
+            .map((MapEntry<String, String> e) => '${e.key}=${e.value}')
             .join('; ');
       }
     } catch (_) {
@@ -1393,9 +1411,7 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
     );
 
     try {
-      final Map<String, String> headers = await _buildDownloadHeaders(
-        _currentUrl.isNotEmpty ? _currentUrl : url,
-      );
+      final Map<String, String> headers = await _buildDownloadHeaders(url);
 
       if (isHls || url.toLowerCase().contains('.m3u8')) {
         await _downloadAndMergeHls(url, stagedFile, task, headers);
@@ -1460,94 +1476,163 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
     );
   }
 
+  String _formatSpeed(int totalBytes, Duration elapsed) {
+    final double seconds = elapsed.inMilliseconds / 1000.0;
+    if (seconds <= 0.05) return '0 KB/s';
+    final double bytesPerSec = totalBytes / seconds;
+    if (bytesPerSec >= 1024 * 1024) {
+      return '${(bytesPerSec / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+    }
+    return '${(bytesPerSec / 1024).toStringAsFixed(0)} KB/s';
+  }
+
   Future<void> _downloadAndMergeHls(
     String m3u8Url,
     File outputFile,
     Map<String, dynamic> task,
     Map<String, String> headers,
   ) async {
-    final http.Response playlistResp = await http.get(
-      Uri.parse(m3u8Url),
-      headers: headers,
-    );
-    if (playlistResp.statusCode < 200 || playlistResp.statusCode >= 300) {
-      throw Exception('Playlist HTTP ${playlistResp.statusCode}');
-    }
-
-    final Uri baseUri = Uri.parse(m3u8Url);
-    final List<String> lines = const LineSplitter().convert(playlistResp.body);
-    final List<String> segmentUrls = <String>[];
-
-    for (final String rawLine in lines) {
-      final String line = rawLine.trim();
-      if (line.isEmpty || line.startsWith('#')) continue;
-      segmentUrls.add(baseUri.resolve(line).toString());
-    }
-
-    if (segmentUrls.isEmpty) {
-      throw Exception('No video segments found in HLS playlist');
-    }
-
+    final http.Client client = http.Client();
     final Directory tempDir = await getTemporaryDirectory();
     final Directory chunkDir = Directory(
       '${tempDir.path}/hls_chunks_${DateTime.now().millisecondsSinceEpoch}',
     );
-    await chunkDir.create(recursive: true);
-
-    final File mergedTsFile = File('${chunkDir.path}/merged.ts');
-    final IOSink tsSink = mergedTsFile.openWrite(mode: FileMode.writeOnly);
 
     try {
-      for (int i = 0; i < segmentUrls.length; i++) {
-        final http.Response segResp = await http.get(
-          Uri.parse(segmentUrls[i]),
-          headers: headers,
-        );
-        if (segResp.statusCode < 200 || segResp.statusCode >= 300) {
-          throw Exception('Segment ${i + 1} HTTP ${segResp.statusCode}');
-        }
-
-        tsSink.add(segResp.bodyBytes);
-
-        final double progress = ((i + 1) / segmentUrls.length) * 0.90;
-        task['progress'] = progress;
-        task['status'] =
-            '${(progress * 100).toStringAsFixed(0)}% (${i + 1}/${segmentUrls.length} segments)';
-        _notifyTasksChanged();
+      final http.Response playlistResp = await client
+          .get(Uri.parse(m3u8Url), headers: headers)
+          .timeout(const Duration(seconds: 12));
+      if (playlistResp.statusCode < 200 || playlistResp.statusCode >= 300) {
+        throw Exception('Playlist HTTP ${playlistResp.statusCode}');
       }
-      await tsSink.flush();
-    } finally {
-      await tsSink.close();
-    }
 
-    task['progress'] = 0.93;
-    task['status'] = 'Remuxing into playable MP4...';
-    _notifyTasksChanged();
+      final Uri baseUri = Uri.parse(m3u8Url);
+      final List<String> lines = const LineSplitter().convert(playlistResp.body);
+      final List<String> segmentUrls = <String>[];
 
-    final String primaryCmd =
-        '-y -i "${mergedTsFile.path}" -c copy -bsf:a aac_adtstoasc -movflags +faststart "${outputFile.path}"';
-    var session = await FFmpegKit.execute(primaryCmd);
-    var returnCode = await session.getReturnCode();
+      for (final String rawLine in lines) {
+        final String line = rawLine.trim();
+        if (line.isEmpty || line.startsWith('#')) continue;
+        segmentUrls.add(baseUri.resolve(line).toString());
+      }
 
-    if (!ReturnCode.isSuccess(returnCode)) {
-      final String fallbackCmd =
-          '-y -i "${mergedTsFile.path}" -c copy -movflags +faststart "${outputFile.path}"';
-      session = await FFmpegKit.execute(fallbackCmd);
-      returnCode = await session.getReturnCode();
-    }
+      if (segmentUrls.isEmpty) {
+        throw Exception('No video segments found in HLS playlist');
+      }
 
-    if (!ReturnCode.isSuccess(returnCode)) {
-      final String? logs = await session.getFailStackTrace();
-      throw Exception(
-        'FFmpeg remux failed (${returnCode?.getValue()}): ${logs ?? ''}',
+      await chunkDir.create(recursive: true);
+
+      const int workerCount = 8;
+      int nextIndex = 0;
+      int completedCount = 0;
+      int succeededCount = 0;
+      int totalBytes = 0;
+      final Stopwatch stopwatch = Stopwatch()..start();
+      final List<File?> orderedFiles =
+          List<File?>.filled(segmentUrls.length, null);
+
+      Future<void> runWorker() async {
+        while (true) {
+          final int index = nextIndex;
+          if (index >= segmentUrls.length) break;
+          nextIndex++;
+
+          final String segUrl = segmentUrls[index];
+          List<int>? bytes;
+
+          for (int attempt = 0; attempt < 4; attempt++) {
+            try {
+              final http.Response segResp = await client
+                  .get(Uri.parse(segUrl), headers: headers)
+                  .timeout(const Duration(seconds: 15));
+              if (segResp.statusCode >= 200 &&
+                  segResp.statusCode < 300 &&
+                  segResp.bodyBytes.isNotEmpty) {
+                bytes = segResp.bodyBytes;
+                break;
+              }
+            } catch (_) {
+              // Retry on timeout or socket error.
+            }
+            if (attempt < 3) {
+              await Future<void>.delayed(
+                Duration(milliseconds: 350 * (attempt + 1)),
+              );
+            }
+          }
+
+          if (bytes != null) {
+            final File segFile = File('${chunkDir.path}/seg_$index.ts');
+            await segFile.writeAsBytes(bytes, flush: true);
+            orderedFiles[index] = segFile;
+            succeededCount++;
+            totalBytes += bytes.length;
+          }
+
+          completedCount++;
+          final double progress = (completedCount / segmentUrls.length) * 0.90;
+          final String speed = _formatSpeed(totalBytes, stopwatch.elapsed);
+          task['progress'] = progress;
+          task['status'] =
+              '${(progress * 100).toStringAsFixed(0)}% • $speed ($completedCount/${segmentUrls.length})';
+          _notifyTasksChanged();
+        }
+      }
+
+      await Future.wait(
+        List<Future<void>>.generate(
+          workerCount < segmentUrls.length ? workerCount : segmentUrls.length,
+          (_) => runWorker(),
+        ),
       );
-    }
 
-    await _validateMp4File(outputFile);
+      if (succeededCount == 0) {
+        throw Exception('All ${segmentUrls.length} HLS segments failed');
+      }
 
-    // Delete temporary .ts segments only after remux & validation succeed
-    if (await chunkDir.exists()) {
-      await chunkDir.delete(recursive: true);
+      task['progress'] = 0.92;
+      task['status'] = 'Remuxing into playable MP4...';
+      _notifyTasksChanged();
+
+      final File mergedTsFile = File('${chunkDir.path}/merged.ts');
+      final IOSink tsSink = mergedTsFile.openWrite(mode: FileMode.writeOnly);
+      try {
+        for (final File? segFile in orderedFiles) {
+          if (segFile != null && await segFile.exists()) {
+            tsSink.add(await segFile.readAsBytes());
+          }
+        }
+        await tsSink.flush();
+      } finally {
+        await tsSink.close();
+      }
+
+      final String primaryCmd =
+          '-y -i "${mergedTsFile.path}" -c copy -bsf:a aac_adtstoasc -movflags +faststart "${outputFile.path}"';
+      var session = await FFmpegKit.execute(primaryCmd);
+      var returnCode = await session.getReturnCode();
+
+      if (!ReturnCode.isSuccess(returnCode)) {
+        final String fallbackCmd =
+            '-y -i "${mergedTsFile.path}" -c copy -movflags +faststart "${outputFile.path}"';
+        session = await FFmpegKit.execute(fallbackCmd);
+        returnCode = await session.getReturnCode();
+      }
+
+      if (!ReturnCode.isSuccess(returnCode)) {
+        final String? logs = await session.getFailStackTrace();
+        throw Exception(
+          'FFmpeg remux failed (${returnCode?.getValue()}): ${logs ?? ''}',
+        );
+      }
+
+      await _validateMp4File(outputFile);
+
+      if (await chunkDir.exists()) {
+        await chunkDir.delete(recursive: true);
+      }
+    } finally {
+      client.close();
     }
   }
 
