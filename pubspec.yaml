@@ -40,6 +40,7 @@ dependencies:
   http: ^1.7.0
   open_filex: ^5.0.0
   path_provider: ^2.1.7
+  ffmpeg_kit_flutter_new: ^6.0.2
 
 dev_dependencies:
   flutter_test:

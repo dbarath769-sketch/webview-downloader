@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:http/http.dart' as http;
@@ -1327,6 +1329,58 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
     }
   }
 
+  Future<Map<String, String>> _buildDownloadHeaders(String url) async {
+    final Map<String, String> headers = _requestHeaders();
+    try {
+      final CookieManager cookieManager = CookieManager.instance();
+      final List<Cookie> cookies = await cookieManager.getCookies(
+        url: WebUri(url),
+      );
+      if (cookies.isNotEmpty) {
+        headers['Cookie'] = cookies
+            .map((Cookie c) => '${c.name}=${c.value}')
+            .join('; ');
+      }
+    } catch (_) {
+      // Ignore cookie lookup errors on unsupported platforms/tests.
+    }
+    return headers;
+  }
+
+  Future<void> _validateMp4File(File file) async {
+    if (!await file.exists()) {
+      throw Exception('Output video file does not exist');
+    }
+    final int size = await file.length();
+    if (size < 1024) {
+      throw Exception('Downloaded file is too small ($size bytes)');
+    }
+    final RandomAccessFile raf = await file.open();
+    try {
+      final List<int> header = await raf.read(16);
+      if (header.length < 8) {
+        throw Exception('Invalid video header');
+      }
+      final String firstChar = String.fromCharCode(header[0]);
+      if (firstChar == '<' || firstChar == '{') {
+        throw Exception('Server returned HTML/JSON instead of video');
+      }
+      final String boxType = String.fromCharCodes(header.sublist(4, 8));
+      const List<String> validBoxes = <String>[
+        'ftyp',
+        'moov',
+        'mdat',
+        'wide',
+        'free',
+      ];
+      if (!validBoxes.contains(boxType)) {
+        throw Exception('Invalid MP4 container header ($boxType)');
+      }
+    } finally {
+      await raf.close();
+    }
+  }
+
   Future<void> _executeDownload(Map<String, dynamic> task) async {
     final String url = task['url'] as String;
     final bool isHls = task['isHls'] == true;
@@ -1339,15 +1393,17 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
     );
 
     try {
+      final Map<String, String> headers = await _buildDownloadHeaders(
+        _currentUrl.isNotEmpty ? _currentUrl : url,
+      );
+
       if (isHls || url.toLowerCase().contains('.m3u8')) {
-        await _downloadAndMergeHls(url, stagedFile, task);
+        await _downloadAndMergeHls(url, stagedFile, task, headers);
       } else {
-        await _downloadDirectMp4(url, stagedFile, task);
+        await _downloadDirectMp4(url, stagedFile, task, headers);
       }
 
-      if (!await stagedFile.exists() || await stagedFile.length() == 0) {
-        throw Exception('Output video file is 0 bytes');
-      }
+      await _validateMp4File(stagedFile);
 
       final String publicPath = await _publishToPublicDownloads(
         stagedFile,
@@ -1378,13 +1434,14 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
     String url,
     File outputFile,
     Map<String, dynamic> task,
+    Map<String, String> headers,
   ) async {
     final Dio dio = Dio();
     await dio.download(
       url,
       outputFile.path,
       options: Options(
-        headers: _requestHeaders(),
+        headers: headers,
         followRedirects: true,
         maxRedirects: 5,
       ),
@@ -1407,10 +1464,11 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
     String m3u8Url,
     File outputFile,
     Map<String, dynamic> task,
+    Map<String, String> headers,
   ) async {
     final http.Response playlistResp = await http.get(
       Uri.parse(m3u8Url),
-      headers: _requestHeaders(),
+      headers: headers,
     );
     if (playlistResp.statusCode < 200 || playlistResp.statusCode >= 300) {
       throw Exception('Playlist HTTP ${playlistResp.statusCode}');
@@ -1436,45 +1494,60 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
     );
     await chunkDir.create(recursive: true);
 
-    final List<File> chunkFiles = <File>[];
+    final File mergedTsFile = File('${chunkDir.path}/merged.ts');
+    final IOSink tsSink = mergedTsFile.openWrite(mode: FileMode.writeOnly);
+
     try {
       for (int i = 0; i < segmentUrls.length; i++) {
         final http.Response segResp = await http.get(
           Uri.parse(segmentUrls[i]),
-          headers: _requestHeaders(),
+          headers: headers,
         );
         if (segResp.statusCode < 200 || segResp.statusCode >= 300) {
           throw Exception('Segment ${i + 1} HTTP ${segResp.statusCode}');
         }
 
-        final File chunkFile = File('${chunkDir.path}/seg_$i.ts');
-        await chunkFile.writeAsBytes(segResp.bodyBytes, flush: true);
-        chunkFiles.add(chunkFile);
+        tsSink.add(segResp.bodyBytes);
 
-        final double progress = ((i + 1) / segmentUrls.length) * 0.95;
+        final double progress = ((i + 1) / segmentUrls.length) * 0.90;
         task['progress'] = progress;
         task['status'] =
             '${(progress * 100).toStringAsFixed(0)}% (${i + 1}/${segmentUrls.length} segments)';
         _notifyTasksChanged();
       }
-
-      task['status'] = 'Merging into playable MP4...';
-      _notifyTasksChanged();
-
-      final IOSink sink = outputFile.openWrite(mode: FileMode.writeOnly);
-      try {
-        for (final File chunk in chunkFiles) {
-          final List<int> bytes = await chunk.readAsBytes();
-          sink.add(bytes);
-        }
-        await sink.flush();
-      } finally {
-        await sink.close();
-      }
+      await tsSink.flush();
     } finally {
-      if (await chunkDir.exists()) {
-        await chunkDir.delete(recursive: true);
-      }
+      await tsSink.close();
+    }
+
+    task['progress'] = 0.93;
+    task['status'] = 'Remuxing into playable MP4...';
+    _notifyTasksChanged();
+
+    final String primaryCmd =
+        '-y -i "${mergedTsFile.path}" -c copy -bsf:a aac_adtstoasc -movflags +faststart "${outputFile.path}"';
+    var session = await FFmpegKit.execute(primaryCmd);
+    var returnCode = await session.getReturnCode();
+
+    if (!ReturnCode.isSuccess(returnCode)) {
+      final String fallbackCmd =
+          '-y -i "${mergedTsFile.path}" -c copy -movflags +faststart "${outputFile.path}"';
+      session = await FFmpegKit.execute(fallbackCmd);
+      returnCode = await session.getReturnCode();
+    }
+
+    if (!ReturnCode.isSuccess(returnCode)) {
+      final String? logs = await session.getFailStackTrace();
+      throw Exception(
+        'FFmpeg remux failed (${returnCode?.getValue()}): ${logs ?? ''}',
+      );
+    }
+
+    await _validateMp4File(outputFile);
+
+    // Delete temporary .ts segments only after remux & validation succeed
+    if (await chunkDir.exists()) {
+      await chunkDir.delete(recursive: true);
     }
   }
 
