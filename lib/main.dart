@@ -2,15 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:dio/dio.dart';
-import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
-import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
 import 'package:open_filex/open_filex.dart';
-import 'package:path_provider/path_provider.dart';
+
+import 'download_engine.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -173,7 +171,6 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
 
   final TextEditingController _urlController = TextEditingController();
   final FocusNode _urlFocusNode = FocusNode();
-  final ValueNotifier<int> _tasksNotifier = ValueNotifier<int>(0);
 
   InAppWebViewController? _webViewController;
   bool _showHome = true;
@@ -187,15 +184,8 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
   final Set<String> _inspectedCandidateUrls = <String>{};
   final List<VideoQualityOption> _allRawQualities = <VideoQualityOption>[];
   final List<VideoQualityOption> _detectedQualities = <VideoQualityOption>[];
-  final List<Map<String, dynamic>> _downloadTasks = <Map<String, dynamic>>[];
 
-  int _maxParallelDownloads = 2;
-  int _activeDownloads = 0;
   String _downloadDirectoryPath = '/storage/emulated/0/Download';
-
-  bool get _isDownloading =>
-      _activeDownloads > 0 ||
-      _downloadTasks.any((Map<String, dynamic> task) => task['queued'] == true);
 
   @override
   void initState() {
@@ -219,15 +209,7 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
   void dispose() {
     _urlController.dispose();
     _urlFocusNode.dispose();
-    _tasksNotifier.dispose();
     super.dispose();
-  }
-
-  void _notifyTasksChanged() {
-    _tasksNotifier.value++;
-    if (mounted) {
-      setState(() {});
-    }
   }
 
   String _normalizeInputUrl(String raw) {
@@ -1219,29 +1201,19 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
     required String fileName,
     required String targetDirectory,
   }) {
-    final String safeName =
-        fileName.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-    final Map<String, dynamic> task = <String, dynamic>{
-      'url': option.url,
-      'isHls': option.isHls,
-      'quality': option.label,
-      'name': safeName,
-      'dir': targetDirectory,
-      'path': '$targetDirectory/$safeName',
-      'progress': 0.0,
-      'status': 'Queued (Waiting...)',
-      'queued': true,
-      'done': false,
-      'error': false,
-    };
-
-    _downloadTasks.insert(0, task);
-    _notifyTasksChanged();
+    DownloadEngine.instance.enqueue(
+      url: option.url,
+      isHls: option.isHls,
+      qualityLabel: option.label,
+      fileName: fileName,
+      targetDirectory: targetDirectory,
+      pageUrl: _currentUrl,
+    );
 
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Queued: $safeName (${option.label})'),
+          content: Text('Queued: $fileName (${option.label})'),
           action: SnackBarAction(
             label: 'VIEW',
             textColor: _progressBlue,
@@ -1249,390 +1221,6 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
           ),
         ),
       );
-    }
-
-    _processDownloadQueue();
-  }
-
-  void _processDownloadQueue() {
-    while (_activeDownloads < _maxParallelDownloads) {
-      final int nextIndex = _downloadTasks.lastIndexWhere(
-        (Map<String, dynamic> t) =>
-            t['queued'] == true && t['done'] == false && t['error'] == false,
-      );
-      if (nextIndex == -1) break;
-
-      final Map<String, dynamic> task = _downloadTasks[nextIndex];
-      task['queued'] = false;
-      task['status'] = 'Starting...';
-      _activeDownloads++;
-      _notifyTasksChanged();
-
-      unawaited(_executeDownload(task));
-    }
-  }
-
-  Future<String> _publishToPublicDownloads(
-    File tempOrDirectFile,
-    String targetDirPath,
-    String fileName,
-  ) async {
-    if (!await tempOrDirectFile.exists() ||
-        await tempOrDirectFile.length() == 0) {
-      throw Exception('Downloaded file is empty');
-    }
-
-    final Directory targetDir = Directory(targetDirPath);
-    try {
-      if (!await targetDir.exists()) {
-        await targetDir.create(recursive: true);
-      }
-      final String directPath = '${targetDir.path}/$fileName';
-      if (tempOrDirectFile.path != directPath) {
-        await tempOrDirectFile.copy(directPath);
-        await tempOrDirectFile.delete();
-      }
-      final File finalFile = File(directPath);
-      if (!await finalFile.exists() || await finalFile.length() == 0) {
-        throw Exception('Final file verification failed');
-      }
-      await _triggerMediaScanner(directPath);
-      return directPath;
-    } catch (_) {
-      // Scoped storage fallback via MediaStore.Downloads on Android 10+
-      final String? mediaStorePath = await _storageChannel.invokeMethod<String>(
-        'saveToMediaStoreDownloads',
-        <String, dynamic>{
-          'sourcePath': tempOrDirectFile.path,
-          'fileName': fileName,
-        },
-      );
-      if (await tempOrDirectFile.exists()) {
-        await tempOrDirectFile.delete();
-      }
-      if (mediaStorePath == null || mediaStorePath.isEmpty) {
-        throw Exception('Failed to save to public Downloads');
-      }
-      return mediaStorePath;
-    }
-  }
-
-  Future<void> _triggerMediaScanner(String path) async {
-    if (!Platform.isAndroid) return;
-    try {
-      await _storageChannel.invokeMethod<bool>(
-        'scanFile',
-        <String, dynamic>{'path': path},
-      );
-    } catch (_) {
-      // Ignore scanner errors on non-Android platforms.
-    }
-  }
-
-  Future<Map<String, String>> _buildDownloadHeaders(String targetUrl) async {
-    final String referer = _currentUrl.isNotEmpty ? _currentUrl : targetUrl;
-    final Uri? refUri = Uri.tryParse(referer);
-    final Map<String, String> headers = <String, String>{
-      'User-Agent': _mobileUserAgent,
-      'Referer': referer,
-      if (refUri != null && refUri.hasScheme && refUri.host.isNotEmpty)
-        'Origin': '${refUri.scheme}://${refUri.host}',
-      'Connection': 'keep-alive',
-    };
-
-    try {
-      final CookieManager cookieManager = CookieManager.instance();
-      final Map<String, String> cookieMap = <String, String>{};
-      for (final String candidateUrl in <String>{
-        if (_currentUrl.isNotEmpty) _currentUrl,
-        targetUrl,
-      }) {
-        final List<Cookie> cookies = await cookieManager.getCookies(
-          url: WebUri(candidateUrl),
-        );
-        for (final Cookie c in cookies) {
-          cookieMap[c.name] = c.value.toString();
-        }
-      }
-      if (cookieMap.isNotEmpty) {
-        headers['Cookie'] = cookieMap.entries
-            .map((MapEntry<String, String> e) => '${e.key}=${e.value}')
-            .join('; ');
-      }
-    } catch (_) {
-      // Ignore cookie lookup errors on unsupported platforms/tests.
-    }
-    return headers;
-  }
-
-  Future<void> _validateMp4File(File file) async {
-    if (!await file.exists()) {
-      throw Exception('Output video file does not exist');
-    }
-    final int size = await file.length();
-    if (size < 1024) {
-      throw Exception('Downloaded file is too small ($size bytes)');
-    }
-    final RandomAccessFile raf = await file.open();
-    try {
-      final List<int> header = await raf.read(16);
-      if (header.length < 8) {
-        throw Exception('Invalid video header');
-      }
-      final String firstChar = String.fromCharCode(header[0]);
-      if (firstChar == '<' || firstChar == '{') {
-        throw Exception('Server returned HTML/JSON instead of video');
-      }
-      final String boxType = String.fromCharCodes(header.sublist(4, 8));
-      const List<String> validBoxes = <String>[
-        'ftyp',
-        'moov',
-        'mdat',
-        'wide',
-        'free',
-      ];
-      if (!validBoxes.contains(boxType)) {
-        throw Exception('Invalid MP4 container header ($boxType)');
-      }
-    } finally {
-      await raf.close();
-    }
-  }
-
-  Future<void> _executeDownload(Map<String, dynamic> task) async {
-    final String url = task['url'] as String;
-    final bool isHls = task['isHls'] == true;
-    final String fileName = task['name'] as String;
-    final String targetDir = task['dir'] as String;
-
-    final Directory tempRoot = await getTemporaryDirectory();
-    final File stagedFile = File(
-      '${tempRoot.path}/dl_${DateTime.now().millisecondsSinceEpoch}_$fileName',
-    );
-
-    try {
-      final Map<String, String> headers = await _buildDownloadHeaders(url);
-
-      if (isHls || url.toLowerCase().contains('.m3u8')) {
-        await _downloadAndMergeHls(url, stagedFile, task, headers);
-      } else {
-        await _downloadDirectMp4(url, stagedFile, task, headers);
-      }
-
-      await _validateMp4File(stagedFile);
-
-      final String publicPath = await _publishToPublicDownloads(
-        stagedFile,
-        targetDir,
-        fileName,
-      );
-
-      task['path'] = publicPath;
-      task['progress'] = 1.0;
-      task['status'] = 'Completed';
-      task['done'] = true;
-      task['error'] = false;
-    } catch (e) {
-      if (await stagedFile.exists()) {
-        await stagedFile.delete();
-      }
-      task['status'] = 'Failed: $e';
-      task['error'] = true;
-      task['done'] = false;
-    } finally {
-      _activeDownloads = (_activeDownloads - 1).clamp(0, 999);
-      _notifyTasksChanged();
-      _processDownloadQueue();
-    }
-  }
-
-  Future<void> _downloadDirectMp4(
-    String url,
-    File outputFile,
-    Map<String, dynamic> task,
-    Map<String, String> headers,
-  ) async {
-    final Dio dio = Dio();
-    await dio.download(
-      url,
-      outputFile.path,
-      options: Options(
-        headers: headers,
-        followRedirects: true,
-        maxRedirects: 5,
-      ),
-      onReceiveProgress: (int received, int total) {
-        if (total > 0) {
-          final double pct = (received / total).clamp(0.0, 1.0);
-          task['progress'] = pct;
-          task['status'] =
-              '${(pct * 100).toStringAsFixed(1)}% (${(received / (1024 * 1024)).toStringAsFixed(1)} MB)';
-        } else {
-          final double mb = received / (1024 * 1024);
-          task['status'] = '${mb.toStringAsFixed(1)} MB';
-        }
-        _notifyTasksChanged();
-      },
-    );
-  }
-
-  String _formatSpeed(int totalBytes, Duration elapsed) {
-    final double seconds = elapsed.inMilliseconds / 1000.0;
-    if (seconds <= 0.05) return '0 KB/s';
-    final double bytesPerSec = totalBytes / seconds;
-    if (bytesPerSec >= 1024 * 1024) {
-      return '${(bytesPerSec / (1024 * 1024)).toStringAsFixed(1)} MB/s';
-    }
-    return '${(bytesPerSec / 1024).toStringAsFixed(0)} KB/s';
-  }
-
-  Future<void> _downloadAndMergeHls(
-    String m3u8Url,
-    File outputFile,
-    Map<String, dynamic> task,
-    Map<String, String> headers,
-  ) async {
-    final http.Client client = http.Client();
-    final Directory tempDir = await getTemporaryDirectory();
-    final Directory chunkDir = Directory(
-      '${tempDir.path}/hls_chunks_${DateTime.now().millisecondsSinceEpoch}',
-    );
-
-    try {
-      final http.Response playlistResp = await client
-          .get(Uri.parse(m3u8Url), headers: headers)
-          .timeout(const Duration(seconds: 12));
-      if (playlistResp.statusCode < 200 || playlistResp.statusCode >= 300) {
-        throw Exception('Playlist HTTP ${playlistResp.statusCode}');
-      }
-
-      final Uri baseUri = Uri.parse(m3u8Url);
-      final List<String> lines = const LineSplitter().convert(playlistResp.body);
-      final List<String> segmentUrls = <String>[];
-
-      for (final String rawLine in lines) {
-        final String line = rawLine.trim();
-        if (line.isEmpty || line.startsWith('#')) continue;
-        segmentUrls.add(baseUri.resolve(line).toString());
-      }
-
-      if (segmentUrls.isEmpty) {
-        throw Exception('No video segments found in HLS playlist');
-      }
-
-      await chunkDir.create(recursive: true);
-
-      const int workerCount = 8;
-      int nextIndex = 0;
-      int completedCount = 0;
-      int succeededCount = 0;
-      int totalBytes = 0;
-      final Stopwatch stopwatch = Stopwatch()..start();
-      final List<File?> orderedFiles =
-          List<File?>.filled(segmentUrls.length, null);
-
-      Future<void> runWorker() async {
-        while (true) {
-          final int index = nextIndex;
-          if (index >= segmentUrls.length) break;
-          nextIndex++;
-
-          final String segUrl = segmentUrls[index];
-          List<int>? bytes;
-
-          for (int attempt = 0; attempt < 4; attempt++) {
-            try {
-              final http.Response segResp = await client
-                  .get(Uri.parse(segUrl), headers: headers)
-                  .timeout(const Duration(seconds: 15));
-              if (segResp.statusCode >= 200 &&
-                  segResp.statusCode < 300 &&
-                  segResp.bodyBytes.isNotEmpty) {
-                bytes = segResp.bodyBytes;
-                break;
-              }
-            } catch (_) {
-              // Retry on timeout or socket error.
-            }
-            if (attempt < 3) {
-              await Future<void>.delayed(
-                Duration(milliseconds: 350 * (attempt + 1)),
-              );
-            }
-          }
-
-          if (bytes != null) {
-            final File segFile = File('${chunkDir.path}/seg_$index.ts');
-            await segFile.writeAsBytes(bytes, flush: true);
-            orderedFiles[index] = segFile;
-            succeededCount++;
-            totalBytes += bytes.length;
-          }
-
-          completedCount++;
-          final double progress = (completedCount / segmentUrls.length) * 0.90;
-          final String speed = _formatSpeed(totalBytes, stopwatch.elapsed);
-          task['progress'] = progress;
-          task['status'] =
-              '${(progress * 100).toStringAsFixed(0)}% • $speed ($completedCount/${segmentUrls.length})';
-          _notifyTasksChanged();
-        }
-      }
-
-      await Future.wait(
-        List<Future<void>>.generate(
-          workerCount < segmentUrls.length ? workerCount : segmentUrls.length,
-          (_) => runWorker(),
-        ),
-      );
-
-      if (succeededCount == 0) {
-        throw Exception('All ${segmentUrls.length} HLS segments failed');
-      }
-
-      task['progress'] = 0.92;
-      task['status'] = 'Remuxing into playable MP4...';
-      _notifyTasksChanged();
-
-      final File mergedTsFile = File('${chunkDir.path}/merged.ts');
-      final IOSink tsSink = mergedTsFile.openWrite(mode: FileMode.writeOnly);
-      try {
-        for (final File? segFile in orderedFiles) {
-          if (segFile != null && await segFile.exists()) {
-            tsSink.add(await segFile.readAsBytes());
-          }
-        }
-        await tsSink.flush();
-      } finally {
-        await tsSink.close();
-      }
-
-      final String primaryCmd =
-          '-y -i "${mergedTsFile.path}" -c copy -bsf:a aac_adtstoasc -movflags +faststart "${outputFile.path}"';
-      var session = await FFmpegKit.execute(primaryCmd);
-      var returnCode = await session.getReturnCode();
-
-      if (!ReturnCode.isSuccess(returnCode)) {
-        final String fallbackCmd =
-            '-y -i "${mergedTsFile.path}" -c copy -movflags +faststart "${outputFile.path}"';
-        session = await FFmpegKit.execute(fallbackCmd);
-        returnCode = await session.getReturnCode();
-      }
-
-      if (!ReturnCode.isSuccess(returnCode)) {
-        final String? logs = await session.getFailStackTrace();
-        throw Exception(
-          'FFmpeg remux failed (${returnCode?.getValue()}): ${logs ?? ''}',
-        );
-      }
-
-      await _validateMp4File(outputFile);
-
-      if (await chunkDir.exists()) {
-        await chunkDir.delete(recursive: true);
-      }
-    } finally {
-      client.close();
     }
   }
 
@@ -1645,24 +1233,20 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
             appBar: AppBar(
               title: const Text('Downloads'),
               actions: [
-                if (_downloadTasks.isNotEmpty)
+                if (DownloadEngine.instance.tasks.isNotEmpty)
                   IconButton(
                     icon: const Icon(Icons.delete_sweep_outlined),
                     tooltip: 'Clear finished',
-                    onPressed: () {
-                      _downloadTasks.removeWhere(
-                        (Map<String, dynamic> t) =>
-                            t['done'] == true || t['error'] == true,
-                      );
-                      _notifyTasksChanged();
-                    },
+                    onPressed: DownloadEngine.instance.clearFinished,
                   ),
               ],
             ),
             body: ValueListenableBuilder<int>(
-              valueListenable: _tasksNotifier,
+              valueListenable: DownloadEngine.instance.tasksVersion,
               builder: (BuildContext context, int _, Widget? _) {
-                if (_downloadTasks.isEmpty) {
+                final List<Map<String, dynamic>> tasks =
+                    DownloadEngine.instance.tasks;
+                if (tasks.isEmpty) {
                   return const Center(
                     child: Text(
                       'No downloads yet.',
@@ -1672,9 +1256,9 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
                 }
                 return ListView.builder(
                   padding: const EdgeInsets.all(12),
-                  itemCount: _downloadTasks.length,
+                  itemCount: tasks.length,
                   itemBuilder: (BuildContext context, int index) {
-                    final Map<String, dynamic> task = _downloadTasks[index];
+                    final Map<String, dynamic> task = tasks[index];
                     final bool done = task['done'] == true;
                     final bool error = task['error'] == true;
                     final bool queued = task['queued'] == true;
@@ -1741,10 +1325,8 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
                                     Icons.delete_outline,
                                     color: Colors.white54,
                                   ),
-                                  onPressed: () {
-                                    _downloadTasks.removeAt(index);
-                                    _notifyTasksChanged();
-                                  },
+                                  onPressed: () =>
+                                      DownloadEngine.instance.removeTaskAt(index),
                                 ),
                               ],
                             ),
@@ -1829,7 +1411,8 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
                               children: List<Widget>.generate(5, (int i) {
                                 final int count = i + 1;
                                 final bool selected =
-                                    _maxParallelDownloads == count;
+                                    DownloadEngine.instance.maxParallelDownloads ==
+                                        count;
                                 return ChoiceChip(
                                   label: Text('$count'),
                                   selected: selected,
@@ -1842,11 +1425,9 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
                                     fontWeight: FontWeight.bold,
                                   ),
                                   onSelected: (_) {
-                                    setState(() {
-                                      _maxParallelDownloads = count;
-                                    });
+                                    DownloadEngine.instance
+                                        .setMaxParallelDownloads(count);
                                     setLocalState(() {});
-                                    _processDownloadQueue();
                                   },
                                 );
                               }),
@@ -2077,28 +1658,33 @@ class _BrowserHomePageState extends State<BrowserHomePage> {
             ),
           ),
           actions: [
-            Stack(
-              alignment: Alignment.center,
-              children: [
-                IconButton(
-                  icon: const Icon(Icons.download_for_offline_outlined),
-                  tooltip: 'Downloads',
-                  onPressed: _openDownloadsPage,
-                ),
-                if (_isDownloading)
-                  Positioned(
-                    right: 10,
-                    top: 10,
-                    child: Container(
-                      width: 9,
-                      height: 9,
-                      decoration: const BoxDecoration(
-                        color: _accentRed,
-                        shape: BoxShape.circle,
-                      ),
+            ValueListenableBuilder<int>(
+              valueListenable: DownloadEngine.instance.tasksVersion,
+              builder: (BuildContext context, int _, Widget? _) {
+                return Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    IconButton(
+                      icon: const Icon(Icons.download_for_offline_outlined),
+                      tooltip: 'Downloads',
+                      onPressed: _openDownloadsPage,
                     ),
-                  ),
-              ],
+                    if (DownloadEngine.instance.isDownloading)
+                      Positioned(
+                        right: 10,
+                        top: 10,
+                        child: Container(
+                          width: 9,
+                          height: 9,
+                          decoration: const BoxDecoration(
+                            color: _accentRed,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
             ),
             IconButton(
               icon: const Icon(Icons.settings_outlined),

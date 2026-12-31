@@ -71,6 +71,19 @@ class MainActivity : FlutterActivity() {
 
                     "requestStoragePermission" -> {
                         val openSettings = call.argument<Boolean>("openSettings") ?: false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            if (ContextCompat.checkSelfPermission(
+                                    this,
+                                    Manifest.permission.POST_NOTIFICATIONS
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                ActivityCompat.requestPermissions(
+                                    this,
+                                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                                    1002
+                                )
+                            }
+                        }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                             val granted = Environment.isExternalStorageManager()
                             if (!granted && openSettings) {
@@ -103,6 +116,32 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(writeGranted)
                         }
+                    }
+
+                    "startOrUpdateForegroundService" -> {
+                        val title = call.argument<String>("title") ?: "Downloading video..."
+                        val status = call.argument<String>("status") ?: "Preparing..."
+                        val progress = call.argument<Int>("progress") ?: 0
+                        val intent = Intent(applicationContext, DownloadForegroundService::class.java).apply {
+                            action = DownloadForegroundService.ACTION_START_OR_UPDATE
+                            putExtra(DownloadForegroundService.EXTRA_TITLE, title)
+                            putExtra(DownloadForegroundService.EXTRA_STATUS, status)
+                            putExtra(DownloadForegroundService.EXTRA_PROGRESS, progress)
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            applicationContext.startForegroundService(intent)
+                        } else {
+                            applicationContext.startService(intent)
+                        }
+                        result.success(true)
+                    }
+
+                    "stopForegroundService" -> {
+                        val intent = Intent(applicationContext, DownloadForegroundService::class.java).apply {
+                            action = DownloadForegroundService.ACTION_STOP
+                        }
+                        applicationContext.startService(intent)
+                        result.success(true)
                     }
 
                     "saveToMediaStoreDownloads" -> {
